@@ -2,6 +2,30 @@
 
 Il progetto usa tre osservazioni satellitari `clear-sky`, meteo giornaliero storico e futuro perturbato, informazioni sulle nubi, calendario e clima per prevedere NDVI, GNDVI ed EVI alle tre acquisizioni successive. L'obiettivo è stimare i quantili 0.1, 0.5 e 0.9, per un totale di 27 valori per finestra. Il repository contiene il loader, gli imputatori storici, le baseline e le metriche. Il forecaster neurale probabilistico è ancora da implementare. [Traccia del progetto](DL_Project.pdf) · [Documentazione del dataset](DATA/README.md)
 
+## Dataset e feature
+
+Le serie derivano dai minicubi GreenEarthNet (Sentinel-2, Europa 2017–2022) integrati con osservazioni meteorologiche giornaliere E-OBS. Gli indici sono mediati sui pixel validi di classe *cropland*. Le finestre hanno tre acquisizioni storiche e tre future; la lunghezza giornaliera varia con la disponibilità delle acquisizioni.
+
+| Split | Directory sotto `DATA/` | Utilizzo |
+|---|---|---|
+| Train | `train_multi_output_clear_sky/` | Fitting e validation interna |
+| ID | `val_chopped_multi_output_clear_sky/` | Valutazione finale in-distribution |
+| OOD-S | `ood-s_chopped_multi_output_clear_sky/` | Valutazione finale su aree non viste |
+| OOD-T | `ood-t_chopped_multi_output_clear_sky/` | Valutazione finale su periodi non visti |
+
+Ogni area comprende un file NPZ con le finestre nella scala originale e un JSON con nomi delle feature e metadati. Gli array principali sono `history`, `history_mask`, `future`, `future_mask`, `future_noise`, `target`, `target_mask`, `future_target_positions`, timestamp e `climate`. Le maschere sorgente valgono `True` dove il dato è mancante. Le colonne 18–20 di `future` sono placeholder e non vengono usate come covariate: i valori futuri reali sono in `target`.
+
+| Colonne | Contenuto |
+|---|---|
+| 0–7 | vento, umidità, irraggiamento, pioggia, pressione e temperature media/minima/massima |
+| 8–10 | nubi spesse, nubi sottili e ombre delle nubi |
+| 11–17 | giorno dell'anno e armoniche Fourier |
+| 18–20 | NDVI, GNDVI ed EVI storici |
+
+Gli indici sono definiti come `NDVI=(NIR-Red)/(NIR+Red)`, `GNDVI=(NIR-Green)/(NIR+Green)` ed `EVI=2.5*(NIR-Red)/(NIR+6*Red-7.5*Blue+1)`. NDVI misura soprattutto vigoria e copertura verde, GNDVI è più sensibile alla clorofilla ed EVI è pensato per vegetazione densa con correzioni atmosferiche e del suolo.
+
+Le classi climatiche supportate sono BSk, Cfa, Cfb, Csa, Csb, Dfa, Dfb e Dfc. Classi assenti o non riconosciute usano il token `<UNKNOWN>`; durante il training il climate dropout può sostituire una classe nota con tale token per migliorare la robustezza.
+
 ## Imputazione degli indici storici
 
 `interpolation.strategy: "linear"` è l'impostazione predefinita per NDVI, GNDVI ed EVI storici nelle colonne 18–20. La factory comprende anche Bi-GRU (`bigru` o `model`), MAE Transformer (`mae`), spline e altri metodi. La scelta dell'imputatore e il profilo meteorologico sono due opzioni indipendenti. Il benchmark leave-one-out misura la ricostruzione storica. Il contributo al forecasting finale va misurato con una valutazione dedicata.
