@@ -12,11 +12,21 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Union, Sequence
 import numpy as np
 import torch
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 from src.data.transforms import ArcsinhScaler
 from src.data.climate import encode_climate, NUM_CLIMATES
 from src.data.interpolation import InterpolationFactory, BaseInterpolator
+from src.data.weather_preprocessor import WeatherPreprocessor
+
+WEATHER_MASK_KEYS = (
+    "weather_original_missing_mask",
+    "weather_invalid_mask",
+    "weather_interpolated_mask",
+    "weather_mask",
+    "weather_reconstruction_mask",
+)
 
 
 class HistoryImputationDataset(Dataset):
@@ -40,6 +50,7 @@ class HistoryImputationDataset(Dataset):
         interpolation_kwargs: Optional[Dict] = None,
         seed: int = 42,
         loo_all_points: bool = False,
+        weather_preprocessor: Optional[WeatherPreprocessor] = None,
     ):
         """
         loo_all_points=True builds a deterministic leave-one-out evaluation set: every window
@@ -52,6 +63,7 @@ class HistoryImputationDataset(Dataset):
         self.scaler = scaler
         self.loo_all_points = loo_all_points
         self.drop_ranks: Optional[List[int]] = [] if loo_all_points else None
+        self.weather_preprocessor = weather_preprocessor or WeatherPreprocessor()
         self.mask_dropout = mask_dropout
         self.climate_dropout_p = climate_dropout_p
         self.interpolation_columns = interpolation_columns
@@ -87,13 +99,17 @@ class HistoryImputationDataset(Dataset):
             norm_targets_list = []
             obs_mask_list = []
             valid_indices_list = []
+            weather_original_missing_list = []
+            weather_invalid_list = []
+            weather_available_list = []
+            weather_interpolated_list = []
             climate_ids_arr = np.empty(num_samples, dtype=np.int64)
 
             for s_idx in range(num_samples):
                 h_s = histories[s_idx].astype(np.float32)
                 m_s = masks[s_idx]
-                nw = self.scaler.transform_features(h_s)[:, :18]
-                nw = np.nan_to_num(nw, nan=0.0).astype(np.float32, copy=False)
+                weather = self.weather_preprocessor.transform(h_s, m_s, self.scaler)
+                nw = weather.values.astype(np.float32, copy=False)
                 nt = self.scaler.transform_targets(h_s[:, 18:21]).astype(np.float32, copy=False)
                 om = (~m_s[:, 18]).astype(bool, copy=False)
                 vi = np.where(om)[0].astype(np.int64, copy=False)
@@ -102,6 +118,10 @@ class HistoryImputationDataset(Dataset):
                 norm_targets_list.append(nt)
                 obs_mask_list.append(om)
                 valid_indices_list.append(vi)
+                weather_original_missing_list.append(weather.original_missing)
+                weather_invalid_list.append(weather.invalid)
+                weather_available_list.append(weather.available)
+                weather_interpolated_list.append(weather.interpolated)
                 climate_ids_arr[s_idx] = encode_climate(str(climates[s_idx]))
 
             self.file_cache[fpath] = {
@@ -112,6 +132,10 @@ class HistoryImputationDataset(Dataset):
                 "norm_targets": norm_targets_list,
                 "obs_mask": obs_mask_list,
                 "valid_indices": valid_indices_list,
+                "weather_original_missing": weather_original_missing_list,
+                "weather_invalid": weather_invalid_list,
+                "weather_available": weather_available_list,
+                "weather_interpolated": weather_interpolated_list,
                 "climate_ids": climate_ids_arr,
             }
 
@@ -155,8 +179,11 @@ class HistoryImputationDataset(Dataset):
         valid_indices = cached["valid_indices"][s_idx]
         climate_id = int(cached["climate_ids"][s_idx])
         raw_climate = str(cached["climate"][s_idx])
-
         L = norm_weather_calendar.shape[0]
+        weather_original_missing = cached["weather_original_missing"][s_idx]
+        weather_invalid = cached["weather_invalid"][s_idx]
+        weather_available = cached["weather_available"][s_idx]
+        weather_interpolated = cached["weather_interpolated"][s_idx]
 
         # 2. Self-Supervised Mask Dropout (for training reconstruction)
         input_obs_mask = obs_mask.copy()
@@ -213,9 +240,10 @@ class HistoryImputationDataset(Dataset):
         delta_t, orbital_phase, missed_revisits = self._compute_orbital_dynamics(input_obs_mask)
         orbital_feats = np.stack([delta_t, orbital_phase, missed_revisits], axis=-1)  # (L, 3)
 
-        # Concatenate full input vector:
-        # [weather_calendar (18), input_targets (3), mask_feature (3), orbital_feats (3)] -> total 27 dims
-        model_input = np.concatenate([norm_weather_calendar, input_targets, mask_feature, orbital_feats], axis=-1)
+        features = [norm_weather_calendar, input_targets, mask_feature, orbital_feats]
+        if self.weather_preprocessor.uses_masks:
+            features.append(weather_available[:, :8])
+        model_input = np.concatenate(features, axis=-1)
         model_input = np.nan_to_num(model_input, nan=0.0)
 
         clean_norm_targets = np.nan_to_num(norm_targets, nan=0.0)
@@ -227,6 +255,11 @@ class HistoryImputationDataset(Dataset):
             "loss_mask": torch.from_numpy(eval_supervision_mask).bool(),
             "all_obs_mask": torch.from_numpy(obs_mask).bool(),
             "drop_rank": torch.tensor(drop_rank, dtype=torch.long),
+            "weather_original_missing_mask": torch.from_numpy(weather_original_missing),
+            "weather_invalid_mask": torch.from_numpy(weather_invalid),
+            "weather_interpolated_mask": torch.from_numpy(weather_interpolated),
+            "weather_mask": torch.from_numpy(weather_available[:, :8]),
+            "weather_reconstruction_mask": torch.from_numpy(weather_available[:, :11]),
             "length": L,
         }
 
@@ -269,4 +302,9 @@ def collate_history_batch(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, tor
         "padding_mask": padding_mask,
         "drop_ranks": drop_ranks,
         "lengths": torch.tensor(lengths, dtype=torch.long),
+        **{
+            key: pad_sequence([item[key] for item in batch], batch_first=True)
+            for key in WEATHER_MASK_KEYS
+            if key in batch[0]
+        },
     }

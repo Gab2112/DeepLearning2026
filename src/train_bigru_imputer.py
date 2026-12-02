@@ -3,13 +3,15 @@ Training and Validation Pipeline for the Bi-GRU Past Time-Series Imputer.
 Configured centrally via configs/config.yaml.
 Executes:
 1. Spatial Tile-based Train/Val splitting.
-2. ArcsinhScaler normalization using existing train scaler.json.
+2. ArcsinhScaler normalization fitted on the fitting tiles.
 3. Sentinel-2 5-day orbital revisit dynamics + Climate Embedding.
 4. Self-supervised training with masked reconstruction loss + smoothness penalty.
 5. Checkpointing and evaluation on original scale.
 """
 
 import argparse
+import hashlib
+import json
 import sys
 from pathlib import Path
 import time
@@ -25,12 +27,14 @@ from torch.utils.data import DataLoader
 import numpy as np
 
 from src.utils.config import load_config
-from src.data.transforms import ArcsinhScaler
-from src.data.splits import get_train_val_tile_split
+from src.data.scaler_fit import experiment_checkpoint_path, resolve_experiment_scaler
+from src.data.splits import get_experiment_split
 from src.data.history_dataset import HistoryImputationDataset, collate_history_batch
+from src.data.weather_preprocessor import configure_imputer_weather
 from src.models.bigru_imputer import compute_masked_loss
-from src.models.frozen import extract_arch, file_sha256, load_frozen_model, save_frozen_checkpoint
+from src.models.frozen import extract_arch, load_frozen_model, save_frozen_checkpoint
 from src.models.history_imputer import BiGRUHistoryImputer
+from src.utils.checkpoints import complete_training_checkpoint
 
 
 def train_bigru_imputer(
@@ -44,6 +48,7 @@ def train_bigru_imputer(
 ) -> Path:
     # 1. Caricamento configurazione centralizzata da YAML
     cfg = load_config(config_path)
+    weather = configure_imputer_weather(cfg, "imputer_model")
 
     paths_cfg = cfg["paths"]
     data_cfg = cfg["data"]
@@ -52,15 +57,14 @@ def train_bigru_imputer(
     interp_cfg = cfg.get("interpolation", {})
 
     data_dir = paths_cfg["train_data_dir"]
-    scaler_path = paths_cfg["scaler_path"]
     target_save_path = (
         Path(save_path)
         if save_path is not None
-        else Path(paths_cfg["checkpoints_dir"]) / t_cfg["checkpoint_name"]
+        else experiment_checkpoint_path(
+            cfg, weather, paths_cfg["checkpoints_dir"] / t_cfg["checkpoint_name"]
+        )
     )
 
-    num_train_tiles = data_cfg["num_train_tiles"]
-    num_val_tiles = data_cfg["num_val_tiles"]
     climate_dropout_p = data_cfg["climate_dropout_p"]
     seed = int(data_cfg["seed"])
 
@@ -90,38 +94,23 @@ def train_bigru_imputer(
     print(f"[*] Checkpoint Target: {target_save_path}")
 
     # 2. Tile Partitioning (Split geografico disgiunto e stratificato per clima)
-    all_files = sorted(list(data_dir.glob("*.npz")))
-    if len(all_files) == 0:
-        raise FileNotFoundError(f"Nessun file .npz trovato nella cartella:\n  {data_dir.resolve()}")
-
-    required_tiles = num_train_tiles + num_val_tiles
-    if len(all_files) < required_tiles:
-        raise ValueError(
-            f"Trovati {len(all_files)} file .npz in {data_dir}, ma ne sono richiesti almeno {required_tiles} "
-            f"(train={num_train_tiles}, val={num_val_tiles})."
-        )
-
-    train_files, val_files, split_summary = get_train_val_tile_split(
-        data_dir, num_val_tiles=num_val_tiles, seed=seed
-    )
-    if num_train_tiles < len(train_files):
-        train_files = train_files[:num_train_tiles]
+    train_files, val_files, split_summary = get_experiment_split(cfg)
     if max_train_tiles is not None:
         train_files = train_files[:max_train_tiles]
     if max_val_tiles is not None:
         val_files = val_files[:max_val_tiles]
-
     assert set(train_files).isdisjoint(set(val_files)), "Data leakage: train_files and val_files overlap!"
-
-    print(f"[*] Train Tiles: {len(train_files)} | Val Tiles: {len(val_files)} (su {len(all_files)} totali)")
+    print(f"[*] Train Tiles: {len(train_files)} | Val Tiles: {len(val_files)}")
     if max_train_tiles is None and max_val_tiles is None:
         print(f"[*] Climi Train: {split_summary['train']}")
         print(f"[*] Climi Val  : {split_summary['val']}")
 
     # 3. Scaler
-    scaler = ArcsinhScaler(scaler_path)
-    scaler_sha = file_sha256(scaler_path)
-    print(f"[*] Scaler caricato da: {scaler_path}")
+    scaler = resolve_experiment_scaler(cfg, weather, train_files, val_files)
+    scaler_payload = scaler.to_dict()
+    scaler_sha = hashlib.sha256(
+        json.dumps(scaler_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
     # 4. Datasets & Loaders
     print("[*] Indicizzazione dataset in corso...")
@@ -132,6 +121,7 @@ def train_bigru_imputer(
         mask_dropout=True,
         climate_dropout_p=climate_dropout_p,
         seed=seed,
+        weather_preprocessor=weather,
     )
     val_ds = HistoryImputationDataset(
         data_dir,
@@ -141,6 +131,7 @@ def train_bigru_imputer(
         climate_dropout_p=0.0,
         seed=seed + 1,
         loo_all_points=True,
+        weather_preprocessor=weather,
     )
     print(f"[*] Campioni Train: {len(train_ds):,} | Val LOO Targets: {len(val_ds):,}")
 
@@ -162,6 +153,8 @@ def train_bigru_imputer(
     print(" INIZIO CICLO DI ADDESTRAMENTO")
     print("-" * 65)
 
+    training_start = time.perf_counter()
+    optimizer_steps = 0
     for epoch in range(1, epochs_val + 1):
         t0 = time.time()
         model.train()
@@ -185,6 +178,7 @@ def train_bigru_imputer(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
+            optimizer_steps += 1
 
             total_train_loss += loss.item()
             total_train_recon += recon_loss.item()
@@ -254,6 +248,7 @@ def train_bigru_imputer(
                     "val_tiles": [p.name for p in val_files],
                 },
                 full_config=cfg,
+                scaler=scaler_payload,
             )
 
         flag = " [BEST SAVED]" if is_best else ""
@@ -262,12 +257,22 @@ def train_bigru_imputer(
               f"Train Loss: {avg_train_loss:.4f} (Recon: {avg_train_recon:.4f}) | "
               f"Val Loss: {avg_val_loss:.4f} | Val MAE: {avg_val_mae:.4f} [{idx_str}]{flag}")
 
+    if best_val_mae == float("inf") or optimizer_steps == 0:
+        raise RuntimeError("Training produced no usable Bi-GRU checkpoint")
+    best_ckpt = complete_training_checkpoint(
+        target_save_path, epochs=epochs_val, optimizer_steps=optimizer_steps,
+        seconds=time.perf_counter() - training_start, seed=seed,
+    )
+    model.load_state_dict(best_ckpt["model_state_dict"])
+
     print("-" * 65)
     print(f"[*] Training completato! Miglior checkpoint frozen salvato in:\n    {target_save_path}")
 
     if target_save_path.exists():
         model, _ = load_frozen_model(target_save_path, device=device, verify=True)
 
+    val_ds.rng = np.random.RandomState(seed + 1)
+    # Dimostrazione pratica su un campione di validazione
     demonstrate_imputation(model, val_ds, scaler, device)
     return target_save_path
 

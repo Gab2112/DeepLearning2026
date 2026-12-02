@@ -102,6 +102,7 @@ def save_frozen_checkpoint(
     arch: Dict[str, Any],
     metadata: Optional[Dict[str, Any]] = None,
     full_config: Optional[Dict[str, Any]] = None,
+    scaler: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Saves weights + metadata without mutating the live model's requires_grad state.
@@ -134,6 +135,8 @@ def save_frozen_checkpoint(
         },
         "metadata": plain_meta,
     }
+    if scaler is not None:
+        payload["scaler"] = _to_plain(scaler)
 
     for legacy_key in ("epoch", "val_loss", "val_mae_orig", "val_mae_per_index"):
         if legacy_key in plain_meta:
