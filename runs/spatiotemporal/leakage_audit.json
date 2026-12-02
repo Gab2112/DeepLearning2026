@@ -1,0 +1,96 @@
+{
+  "early_latest_timestamp": "2018-12-31T00:00:00.000000000",
+  "excluded_reasons": {
+    "crosses_validation_end": 664,
+    "cutoff_or_embargo": 7342,
+    "no_eligible_fitting_history": 589
+  },
+  "full_empty_calendar_days_between_periods": 30,
+  "late_earliest_timestamp": "2019-01-31T00:00:00.000000000",
+  "manifest_sha256": "e9d06842e2fe6127602b77b6deb00cb2926c7121229e2ac5188ba2eb76cfc0c8",
+  "max_window_calendar_span_days": 96,
+  "metadata_rows_verified": 104699,
+  "pairwise_active_splits": {
+    "fitting__val_combined": {
+      "shared_source_csv_ids": 0,
+      "shared_tiles": 0,
+      "source_ids_with_overlapping_intervals": 0
+    },
+    "fitting__val_spatial": {
+      "shared_source_csv_ids": 0,
+      "shared_tiles": 0,
+      "source_ids_with_overlapping_intervals": 0
+    },
+    "fitting__val_temporal": {
+      "shared_source_csv_ids": 326,
+      "shared_tiles": 60,
+      "source_ids_with_overlapping_intervals": 0
+    },
+    "val_spatial__val_combined": {
+      "shared_source_csv_ids": 194,
+      "shared_tiles": 11,
+      "source_ids_with_overlapping_intervals": 0
+    },
+    "val_spatial__val_temporal": {
+      "shared_source_csv_ids": 0,
+      "shared_tiles": 0,
+      "source_ids_with_overlapping_intervals": 0
+    },
+    "val_temporal__val_combined": {
+      "shared_source_csv_ids": 0,
+      "shared_tiles": 0,
+      "source_ids_with_overlapping_intervals": 0
+    }
+  },
+  "scope": "official train timestamps, manifest membership and sibling JSON source identifiers only; physical footprint identity and model/scaler fitting not certified",
+  "source_ids_shared_across_tiles": 0,
+  "splits": {
+    "excluded": {
+      "max_timestamp": "2020-02-21T00:00:00.000000000",
+      "min_timestamp": "2018-10-24T00:00:00.000000000",
+      "source_csv_ids": 4795,
+      "tiles": 40,
+      "windows": 8595
+    },
+    "fitting": {
+      "max_timestamp": "2018-12-31T00:00:00.000000000",
+      "min_timestamp": "2017-06-03T00:00:00.000000000",
+      "source_csv_ids": 10744,
+      "tiles": 69,
+      "windows": 46086
+    },
+    "reserve": {
+      "max_timestamp": "2020-05-30T00:00:00.000000000",
+      "min_timestamp": "2020-01-01T00:00:00.000000000",
+      "source_csv_ids": 542,
+      "tiles": 28,
+      "windows": 1467
+    },
+    "val_combined": {
+      "max_timestamp": "2019-12-31T00:00:00.000000000",
+      "min_timestamp": "2019-02-01T00:00:00.000000000",
+      "source_csv_ids": 1508,
+      "tiles": 12,
+      "windows": 5728
+    },
+    "val_spatial": {
+      "max_timestamp": "2018-12-31T00:00:00.000000000",
+      "min_timestamp": "2017-05-14T00:00:00.000000000",
+      "source_csv_ids": 2946,
+      "tiles": 13,
+      "windows": 12306
+    },
+    "val_temporal": {
+      "max_timestamp": "2019-12-31T00:00:00.000000000",
+      "min_timestamp": "2019-01-31T00:00:00.000000000",
+      "source_csv_ids": 7035,
+      "tiles": 60,
+      "windows": 30517
+    }
+  },
+  "status": "PASS",
+  "target_positions_verified": 104699,
+  "tile_timestamp_hashes_verified": 84,
+  "total_windows": 104699,
+  "unique_source_csv_ids": 22197
+}
