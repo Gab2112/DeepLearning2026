@@ -87,6 +87,25 @@ def _to_plain(obj: Any) -> Any:
     return obj
 
 
+def _sanitize_tree(obj: Any) -> Any:
+    """Recursively converts a state/config tree into weights_only=True safe primitives & CPU tensors."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {_sanitize_tree(k): _sanitize_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_tree(v) for v in obj)
+    if isinstance(obj, Path):
+        return obj.as_posix()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, str) and type(obj) is not str:
+        return str(obj)
+    return obj
+
+
 def freeze_model(model: nn.Module) -> nn.Module:
     """eval() mode + requires_grad=False on every parameter."""
     model.eval()
@@ -103,6 +122,8 @@ def save_frozen_checkpoint(
     metadata: Optional[Dict[str, Any]] = None,
     full_config: Optional[Dict[str, Any]] = None,
     scaler: Optional[Dict[str, Any]] = None,
+    optimizer_state_dict: Optional[Dict[str, Any]] = None,
+    training: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Saves weights + metadata without mutating the live model's requires_grad state.
@@ -137,6 +158,10 @@ def save_frozen_checkpoint(
     }
     if scaler is not None:
         payload["scaler"] = _to_plain(scaler)
+    if optimizer_state_dict is not None:
+        payload["optimizer_state_dict"] = _sanitize_tree(optimizer_state_dict)
+    if training is not None:
+        payload["training"] = _to_plain(training)
 
     for legacy_key in ("epoch", "val_loss", "val_mae_orig", "val_mae_per_index"):
         if legacy_key in plain_meta:
@@ -150,11 +175,16 @@ def load_frozen_model(
     path: Union[str, Path],
     device: Optional[str] = None,
     verify: bool = True,
+    *,
+    expected_weather: Optional[Any] = None,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """
     Reloads a frozen model: integrity-checked, eval() mode, requires_grad=False.
     Uses weights_only=True, so no arbitrary pickle code can run.
     """
+    from src.data.transforms import ArcsinhScaler
+    from src.data.weather_preprocessor import checkpoint_weather_preprocessor
+
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(Path(path), map_location="cpu", weights_only=True)
     if not payload.get("frozen", False):
@@ -168,9 +198,15 @@ def load_frozen_model(
             )
 
     model_type = payload["model_type"]
-    arch = payload["config"][CONFIG_KEY[model_type]]
+    cfg_payload = payload.get("config", {})
+    arch = cfg_payload[CONFIG_KEY[model_type]]
+    weather = checkpoint_weather_preprocessor(cfg_payload, arch["input_dim"], expected_weather)
+
     model = build_reconstruction_model(model_type, arch)
     model.load_state_dict(payload["model_state_dict"])
+    model.weather_preprocessor = weather
+    if "scaler" in payload:
+        model.arcsinh_scaler = ArcsinhScaler(payload["scaler"])
     model.to(device)
     freeze_model(model)
     return model, payload

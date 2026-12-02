@@ -249,6 +249,7 @@ def train_bigru_imputer(
                 },
                 full_config=cfg,
                 scaler=scaler_payload,
+                optimizer_state_dict=optimizer.state_dict(),
             )
 
         flag = " [BEST SAVED]" if is_best else ""

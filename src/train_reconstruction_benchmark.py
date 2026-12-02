@@ -1,22 +1,27 @@
 """
-Unified Data-Integrity Audit, Apples-to-Apples Training, Freezing, and Multi-Split
-Leave-One-Out Benchmark for History Reconstruction (Imputation) Models:
+Unified Data-Integrity Audit, Apples-to-Apples Training, Freezing, and Leave-One-Out
+Benchmark for History Reconstruction (Imputation) Models:
   - BiGRUHistoryImputer
   - MAEHistoryImputer
   - Classical interpolation baselines (linear, spline/pchip, forward_fill,
     backward_fill, nearest, mean, median)
 
 Protocol guarantees:
-  1. Training & model selection use ONLY the 70-tile train / 14-tile val_internal
-     partition inside DATA/train_multi_output_clear_sky.
-  2. External splits (id, ood_s, ood_t) are strictly read-only evaluation splits.
+  1. Training, scaling (fitting_tiles), and model selection use ONLY the 70-tile
+     fitting / 14-tile val_internal partition inside DATA/train_multi_output_clear_sky.
+  2. External splits (id, ood_s, ood_t) are NEVER accessed or evaluated unless the
+     explicit `--final-test` flag is passed.
   3. Only `history` (3 sparse clear-sky past observations + daily past weather) is
      ever read; `future`, `future_noise`, and `target` are never touched.
-  4. Winning & per-architecture checkpoints are saved in a SHA-256 verified frozen
+  4. Weather preprocessing supports profiles M0-M4 via WeatherPreprocessor (35 channels
+     with 8 binary availability flags in M1-M4, avoiding raw-zero scaling outliers).
+  5. Winning & per-architecture checkpoints are saved in a SHA-256 verified frozen
      format (weights_only=True compatible, eval mode, requires_grad=False).
 """
 
 import argparse
+import copy
+import hashlib
 import json
 import shutil
 import sys
@@ -34,22 +39,29 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.models.bigru_imputer import compute_masked_loss
 from src.data.history_dataset import HistoryImputationDataset, collate_history_batch
 from src.data.interpolation import InterpolationFactory
-from src.data.splits import get_train_val_tile_split
+from src.data.scaler_fit import (
+    experiment_checkpoint_path,
+    fit_arcsinh_scaler,
+    resolve_experiment_scaler,
+)
+from src.data.splits import get_experiment_split
 from src.data.transforms import ArcsinhScaler
+from src.data.weather_preprocessor import (
+    WEATHER_PROFILES,
+    WeatherPreprocessor,
+    configure_imputer_weather,
+)
+from src.models.bigru_imputer import compute_masked_loss
 from src.models.frozen import (
     build_reconstruction_model,
     dump_json,
     extract_arch,
-    file_sha256,
-    freeze_model,
     load_frozen_model,
     save_frozen_checkpoint,
 )
-from src.models.history_imputer import BiGRUHistoryImputer
-from src.models.mae_imputer import MAEHistoryImputer
+from src.utils.checkpoints import complete_training_checkpoint
 from src.utils.config import load_config
 
 TARGET_NAMES: Tuple[str, ...] = ("NDVI", "GNDVI", "EVI")
@@ -83,27 +95,48 @@ def _collect_csv_sources(file_list: Sequence[Path]) -> set:
     return csvs
 
 
+def _scaler_sha256(scaler: ArcsinhScaler) -> str:
+    serialized = json.dumps(scaler.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
 def run_data_integrity_audit(
     cfg: Dict[str, Any],
     train_files: List[Path],
     val_files: List[Path],
     scaler: ArcsinhScaler,
+    weather: WeatherPreprocessor,
     max_samples_check: int = 32,
+    final_test: bool = False,
 ) -> Dict[str, Any]:
     """
-    Verifies zero data leakage, strict scaler provenance, mask-dropout integrity,
-    and batch-padding invariance before any training starts.
+    Verifies zero data leakage, strict scaler provenance, weather masking sanity,
+    mask-dropout integrity, and batch-padding invariance before any training starts.
     """
     paths_cfg = cfg["paths"]
     train_dir = Path(paths_cfg["train_data_dir"]).resolve()
-    scaler_path = Path(paths_cfg["scaler_path"]).resolve()
+    scaler_mode = cfg.get("scaling", {}).get("mode", "distributed")
+    scaler_sha = _scaler_sha256(scaler)
 
-    # 1. Scaler must come strictly from train_data_dir
-    assert scaler_path.exists(), f"Scaler not found: {scaler_path}"
-    assert scaler_path.parent == train_dir, (
-        f"Scaler provenance violation: {scaler_path} is not inside {train_dir}"
-    )
-    scaler_sha = file_sha256(scaler_path)
+    # 1. Scaler provenance check
+    if scaler_mode == "fitting_tiles":
+        fit_names = sorted(p.name for p in train_files)
+        val_names = {p.name for p in val_files}
+        assert scaler.provenance.get("fit_tiles") == fit_names, (
+            "Scaler provenance fit_tiles does not match the 70-tile fitting split!"
+        )
+        assert set(scaler.provenance.get("fit_tiles", [])).isdisjoint(val_names), (
+            "Scaler provenance leaked validation tiles!"
+        )
+        assert scaler.provenance.get("historical_qc") == weather.historical_qc, (
+            "Scaler historical_qc policy disagrees with WeatherPreprocessor!"
+        )
+    else:
+        scaler_path = Path(paths_cfg["scaler_path"]).resolve()
+        assert scaler_path.exists(), f"Scaler not found: {scaler_path}"
+        assert scaler_path.parent == train_dir, (
+            f"Scaler provenance violation: {scaler_path} is not inside {train_dir}"
+        )
 
     # 2. Disjoint train vs val_internal by path, tile stem, and source minicube CSV
     train_resolved = {p.resolve() for p in train_files}
@@ -118,25 +151,33 @@ def run_data_integrity_audit(
     val_csvs = _collect_csv_sources(val_files)
     assert train_csvs.isdisjoint(val_csvs), "Train and val source CSVs overlap!"
 
-    # 3. Disjoint resolved paths against external evaluation splits
+    # 3. Verify directory isolation from external test splits (without reading them unless final_test=True)
     ext_dirs = {
-        "id": Path(paths_cfg["val_id_data_dir"]),
-        "ood_s": Path(paths_cfg["ood_s_data_dir"]),
-        "ood_t": Path(paths_cfg["ood_t_data_dir"]),
+        "id": Path(paths_cfg["val_id_data_dir"]).resolve(),
+        "ood_s": Path(paths_cfg["ood_s_data_dir"]).resolve(),
+        "ood_t": Path(paths_cfg["ood_t_data_dir"]).resolve(),
     }
     ext_counts: Dict[str, int] = {}
     for split_name, split_dir in ext_dirs.items():
-        ext_files = sorted(split_dir.glob("*.npz"))
-        ext_resolved = {p.resolve() for p in ext_files}
-        assert train_resolved.isdisjoint(ext_resolved), f"Train overlaps {split_name} files!"
-        assert val_resolved.isdisjoint(ext_resolved), f"Val overlaps {split_name} files!"
-        if split_name == "ood_s":
-            ext_stems = {p.stem for p in ext_files}
-            assert train_stems.isdisjoint(ext_stems), "Train and ood_s share spatial tiles!"
-            assert val_stems.isdisjoint(ext_stems), "Val and ood_s share spatial tiles!"
-        ext_counts[split_name] = len(ext_files)
+        assert split_dir != train_dir, f"External split {split_name} points to train_data_dir!"
+        assert all(p.resolve().parent != split_dir for p in train_files), (
+            f"Train file located inside external split {split_name}!"
+        )
+        assert all(p.resolve().parent != split_dir for p in val_files), (
+            f"Val file located inside external split {split_name}!"
+        )
+        if final_test and split_dir.exists():
+            ext_files = sorted(split_dir.glob("*.npz"))
+            ext_resolved = {p.resolve() for p in ext_files}
+            assert train_resolved.isdisjoint(ext_resolved), f"Train overlaps {split_name} files!"
+            assert val_resolved.isdisjoint(ext_resolved), f"Val overlaps {split_name} files!"
+            if split_name == "ood_s":
+                ext_stems = {p.stem for p in ext_files}
+                assert train_stems.isdisjoint(ext_stems), "Train and ood_s share spatial tiles!"
+                assert val_stems.isdisjoint(ext_stems), "Val and ood_s share spatial tiles!"
+            ext_counts[split_name] = len(ext_files)
 
-    # 4. Mask-dropout & no-future-leakage check on HistoryImputationDataset
+    # 4. Mask-dropout, weather preprocessing, and no-future-leakage check on HistoryImputationDataset
     audit_ds = HistoryImputationDataset(
         train_dir,
         scaler=scaler,
@@ -145,6 +186,7 @@ def run_data_integrity_audit(
         climate_dropout_p=0.0,
         seed=123,
         loo_all_points=True,
+        weather_preprocessor=weather,
     )
     for fpath, cache_entry in audit_ds.file_cache.items():
         assert "future" not in cache_entry and "target" not in cache_entry, (
@@ -155,6 +197,16 @@ def run_data_integrity_audit(
     for i in range(min(max_samples_check, len(audit_ds))):
         item = audit_ds[i]
         x = item["input"].numpy()
+        assert x.shape[1] == weather.imputer_input_dim, (
+            f"Expected {weather.imputer_input_dim} channels for profile {weather.profile}, got {x.shape[1]}"
+        )
+        assert np.isfinite(x).all(), "Non-finite values found in HistoryImputationDataset input!"
+        if weather.profile in ("M1", "M2", "M3"):
+            unavailable_w = ~item["weather_mask"].numpy()
+            if np.any(unavailable_w):
+                assert np.allclose(x[:, :8][unavailable_w], 0.0, atol=1e-7), (
+                    "Missing/invalid weather entry was not zero-filled in normalized space!"
+                )
         loss_m = item["loss_mask"].numpy()
         obs_m = item["all_obs_mask"].numpy()
         assert int(loss_m.sum()) == 1, f"Expected 1 masked point, got {loss_m.sum()}"
@@ -180,7 +232,10 @@ def run_data_integrity_audit(
     mixed = collate_history_batch([short_item, long_item])
 
     for mtype, cfg_key in (("bigru", "imputer_model"), ("mae", "mae_model")):
-        arch = extract_arch(mtype, cfg[cfg_key])
+        tmp_cfg = copy.deepcopy(cfg)
+        tmp_cfg["weather_preprocessing"] = {"profile": weather.profile}
+        configure_imputer_weather(tmp_cfg, cfg_key)
+        arch = extract_arch(mtype, tmp_cfg[cfg_key])
         m = build_reconstruction_model(mtype, arch).eval()
         with torch.no_grad():
             p_solo = m(solo["input"], climate_id=solo["climate_id"], padding_mask=solo["padding_mask"])[
@@ -194,7 +249,9 @@ def run_data_integrity_audit(
         padding_diffs[mtype] = diff
 
     return {
-        "scaler_path": str(scaler_path),
+        "weather_profile": weather.profile,
+        "imputer_input_dim": weather.imputer_input_dim,
+        "scaling_mode": scaler_mode,
         "scaler_sha256": scaler_sha,
         "train_tiles": len(train_files),
         "val_tiles": len(val_files),
@@ -202,6 +259,7 @@ def run_data_integrity_audit(
         "val_csvs": len(val_csvs),
         "tile_overlap": 0,
         "csv_overlap": 0,
+        "final_test_enabled": final_test,
         "external_split_tile_counts": ext_counts,
         "mask_dropout_samples_verified": checked,
         "padding_invariance_max_diff": padding_diffs,
@@ -233,7 +291,6 @@ def _compute_regression_metrics(
         n_pts = int(len(yt))
         err = yp - yt
 
-        # Overall across the 3 vegetation indices
         rows.append(
             {
                 "split": split_name,
@@ -246,7 +303,6 @@ def _compute_regression_metrics(
                 "WMAPE": float(np.sum(np.abs(err)) / max(float(np.sum(np.abs(yt))), 1e-8)),
             }
         )
-        # Per vegetation index
         for idx, tname in enumerate(TARGET_NAMES):
             e_i = err[:, idx]
             yt_i = yt[:, idx]
@@ -388,7 +444,7 @@ def evaluate_classical_baseline_loo(
                 p0 = p1 = p2 = None
 
             if p0 is not None:
-                pred_3 = np.stack([p0, p1, p2], axis=1)  # (nf, 3, 3)
+                pred_3 = np.stack([p0, p1, p2], axis=1)
                 if clip_min is not None or clip_max is not None:
                     pred_3 = np.clip(pred_3, a_min=clip_min, a_max=clip_max)
                 preds_list.append(pred_3.reshape(-1, 3).astype(np.float32))
@@ -422,9 +478,11 @@ def train_model_run(
     model_type: str,
     seed: int,
     cfg: Dict[str, Any],
+    weather: WeatherPreprocessor,
     train_ds: HistoryImputationDataset,
     val_loader: DataLoader,
     scaler: ArcsinhScaler,
+    scaler_payload: Dict[str, Any],
     scaler_sha: str,
     train_files: Sequence[Path],
     val_files: Sequence[Path],
@@ -453,20 +511,24 @@ def train_model_run(
     clip_min = interp_cfg.get("clip_min", -1.0)
     clip_max = interp_cfg.get("clip_max", 1.0)
 
+    run_cfg = copy.deepcopy(cfg)
     if model_type == "bigru":
-        arch = extract_arch("bigru", cfg["imputer_model"])
-        t_cfg = cfg["imputer_training"]
+        run_weather = configure_imputer_weather(run_cfg, "imputer_model")
+        arch = extract_arch("bigru", run_cfg["imputer_model"])
+        t_cfg = run_cfg["imputer_training"]
         visible_recon_weight = 0.0
         weather_mask_ratio = 0.0
         weather_recon_weight = 0.0
     elif model_type == "mae":
-        arch = extract_arch("mae", cfg["mae_model"])
-        t_cfg = cfg["mae_training"]
+        run_weather = configure_imputer_weather(run_cfg, "mae_model")
+        arch = extract_arch("mae", run_cfg["mae_model"])
+        t_cfg = run_cfg["mae_training"]
         visible_recon_weight = float(t_cfg.get("visible_recon_weight", 0.25))
         weather_mask_ratio = float(t_cfg.get("weather_mask_ratio", 0.15))
         weather_recon_weight = float(t_cfg.get("weather_recon_weight", 0.1))
     else:
         raise ValueError(f"Unsupported model_type: {model_type}")
+    assert run_weather == weather.for_imputer()
 
     lr = float(t_cfg["learning_rate"])
     weight_decay = float(t_cfg["weight_decay"])
@@ -484,9 +546,15 @@ def train_model_run(
     best_summary: Dict[str, Any] = {}
     history_rows: List[Dict[str, Any]] = []
     no_improve = 0
+    optimizer_steps = 0
+    completed_epochs = 0
+    training_start = time.perf_counter()
 
     print("\n" + "=" * 78)
-    print(f" TRAINING {model_type.upper()} | seed={seed} | params={n_params:,} | epochs={epochs} | device={device}")
+    print(
+        f" TRAINING {model_type.upper()} | profile={weather.profile} ({arch['input_dim']}ch) | "
+        f"seed={seed} | params={n_params:,} | epochs={epochs} | device={device}"
+    )
     print("=" * 78)
 
     for epoch in range(1, epochs + 1):
@@ -523,9 +591,14 @@ def train_model_run(
                 else:
                     vis_loss = torch.tensor(0.0, device=device)
 
-                if weather_recon_weight > 0.0 and torch.any(weather_mask):
+                weather_loss_mask = weather_mask.unsqueeze(-1).expand_as(pred_weather)
+                if weather.uses_masks:
+                    weather_loss_mask = weather_loss_mask & batch["weather_reconstruction_mask"].to(device)
+                if weather_recon_weight > 0.0 and torch.any(weather_loss_mask):
                     w_loss = F.smooth_l1_loss(
-                        pred_weather[weather_mask], x[:, :, :11][weather_mask], reduction="mean"
+                        pred_weather[weather_loss_mask],
+                        x[:, :, :11][weather_loss_mask],
+                        reduction="mean",
                     )
                 else:
                     w_loss = torch.tensor(0.0, device=device)
@@ -540,11 +613,13 @@ def train_model_run(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
+            optimizer_steps += 1
 
             total_train_loss += float(loss.item())
             total_target_recon += float(target_recon.item())
             batches += 1
 
+        completed_epochs = epoch
         avg_train_loss = total_train_loss / max(1, batches)
         avg_train_recon = total_target_recon / max(1, batches)
 
@@ -574,6 +649,8 @@ def train_model_run(
             no_improve = 0
             best_summary = {
                 "model_type": model_type,
+                "weather_profile": weather.profile,
+                "input_dim": arch["input_dim"],
                 "seed": seed,
                 "best_epoch": epoch,
                 "n_parameters": n_params,
@@ -591,6 +668,7 @@ def train_model_run(
                 metadata={
                     "epoch": epoch,
                     "seed": seed,
+                    "weather_profile": weather.profile,
                     "val_loss": float(val_loss),
                     "val_mae_orig": val_mae_orig,
                     "val_rmse_orig": val_rmse_orig,
@@ -599,7 +677,9 @@ def train_model_run(
                     "train_tiles": [p.name for p in train_files],
                     "val_tiles": [p.name for p in val_files],
                 },
-                full_config=cfg,
+                full_config=run_cfg,
+                scaler=scaler_payload,
+                optimizer_state_dict=optimizer.state_dict(),
             )
             best_summary["state_dict_sha256"] = sha
         else:
@@ -608,6 +688,7 @@ def train_model_run(
         history_rows.append(
             {
                 "model": model_type,
+                "weather_profile": weather.profile,
                 "seed": seed,
                 "epoch": epoch,
                 "lr": cur_lr,
@@ -636,6 +717,18 @@ def train_model_run(
             print(f"[*] Early stopping triggered at epoch {epoch} (no improvement for {early_stopping_patience} epochs).")
             break
 
+    if best_val_mae == float("inf") or optimizer_steps == 0:
+        raise RuntimeError(f"Training produced no usable {model_type} checkpoint")
+
+    complete_training_checkpoint(
+        save_path,
+        epochs=completed_epochs,
+        optimizer_steps=optimizer_steps,
+        seconds=time.perf_counter() - training_start,
+        seed=seed,
+    )
+    best_summary["completed_epochs"] = completed_epochs
+    best_summary["optimizer_steps"] = optimizer_steps
     return best_summary, history_rows
 
 
@@ -649,15 +742,18 @@ def _build_markdown_leaderboard(
         "# Reconstruction (History Imputation) Benchmark Leaderboard",
         "",
         "## Winner (Selected Strictly on `val_internal`)",
-        f"- **Winning Architecture**: `{winner_info['best_model']}` (seed `{winner_info['best_seed']}`)",
+        f"- **Winning Architecture**: `{winner_info['best_model']}` (seed `{winner_info['best_seed']}`, profile `{audit_report['weather_profile']}`)",
         f"- **`val_internal` Overall MAE**: `{winner_info['val_internal_mae']:.6f}`",
         f"- **Frozen Checkpoint**: `{winner_info['best_checkpoint']}`",
         f"- **Weights SHA-256**: `{winner_info['state_dict_sha256']}`",
         "",
         "## Data Integrity Audit",
+        f"- Weather profile / imputer channels: `{audit_report['weather_profile']}` / `{audit_report['imputer_input_dim']}`",
+        f"- Scaling mode: `{audit_report['scaling_mode']}`",
         f"- Train tiles / minicubes: `{audit_report['train_tiles']}` / `{audit_report['train_csvs']}`",
         f"- Val tiles / minicubes: `{audit_report['val_tiles']}` / `{audit_report['val_csvs']}`",
         f"- Tile overlap: `{audit_report['tile_overlap']}` | CSV overlap: `{audit_report['csv_overlap']}`",
+        f"- Final test splits evaluated (`--final-test`): `{audit_report['final_test_enabled']}`",
         f"- Scaler SHA-256: `{audit_report['scaler_sha256']}`",
         f"- Padding invariance max diff: `{audit_report['padding_invariance_max_diff']}`",
         "",
@@ -681,11 +777,11 @@ def _build_markdown_leaderboard(
 
     if run_summaries:
         lines.append("## Trained Neural Runs")
-        lines.append("| Model | Seed | Best Epoch | Params | Val MAE (orig) | Weights SHA-256 |")
-        lines.append("|---|---:|---:|---:|---:|---|")
+        lines.append("| Model | Profile | Seed | Best Epoch | Params | Val MAE (orig) | Weights SHA-256 |")
+        lines.append("|---|---|---:|---:|---:|---:|---|")
         for s in run_summaries:
             lines.append(
-                f"| `{s['model_type']}` | {s['seed']} | {s['best_epoch']} | "
+                f"| `{s['model_type']}` | `{s['weather_profile']}` | {s['seed']} | {s['best_epoch']} | "
                 f"{s['n_parameters']:,} | {s['val_mae_orig']:.6f} | `{s['state_dict_sha256'][:16]}...` |"
             )
         lines.append("")
@@ -704,9 +800,20 @@ def run_benchmark(
     max_val_tiles: Optional[int] = None,
     output_dir: Optional[Union[str, Path]] = None,
     frozen_dir: Optional[Union[str, Path]] = None,
+    weather_profile: Optional[str] = None,
+    final_test: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
-    cfg = load_config(config_path)
+    cfg = copy.deepcopy(load_config(config_path))
+    if weather_profile is not None:
+        cfg["weather_preprocessing"] = {
+            **cfg.get("weather_preprocessing", {}),
+            "profile": weather_profile,
+        }
+
+    eval_weather = WeatherPreprocessor(**cfg.get("weather_preprocessing", {}))
+    imputer_weather = eval_weather.for_imputer()
+
     paths_cfg = cfg["paths"]
     data_cfg = cfg["data"]
     interp_cfg = cfg.get("interpolation", {})
@@ -745,29 +852,37 @@ def run_benchmark(
     clip_max = interp_cfg.get("clip_max", 1.0)
 
     train_dir = Path(paths_cfg["train_data_dir"])
-    scaler_path = Path(paths_cfg["scaler_path"])
-    scaler = ArcsinhScaler(scaler_path)
-    scaler_sha = file_sha256(scaler_path)
-
-    train_files, val_files, split_summary = get_train_val_tile_split(
-        train_dir,
-        num_val_tiles=int(data_cfg["num_val_tiles"]),
-        seed=int(data_cfg["seed"]),
-    )
-    if int(data_cfg["num_train_tiles"]) < len(train_files):
-        train_files = train_files[: int(data_cfg["num_train_tiles"])]
+    train_files, val_files, split_summary = get_experiment_split(cfg)
     if max_train_tiles is not None:
         train_files = train_files[:max_train_tiles]
     if max_val_tiles is not None:
         val_files = val_files[:max_val_tiles]
 
+    scaler_mode = cfg.get("scaling", {}).get("mode", "distributed")
+    if (max_train_tiles is not None or max_val_tiles is not None) and scaler_mode == "fitting_tiles":
+        scaler = fit_arcsinh_scaler(train_files, val_files, imputer_weather, int(data_cfg["seed"]))
+    else:
+        scaler = resolve_experiment_scaler(cfg, imputer_weather, train_files, val_files)
+    scaler_payload = scaler.to_dict()
+    scaler_sha = _scaler_sha256(scaler)
+
     print("=" * 78)
     print(" DATA INTEGRITY & ZERO-LEAKAGE AUDIT")
     print("=" * 78)
-    audit_report = run_data_integrity_audit(cfg, train_files, val_files, scaler)
+    audit_report = run_data_integrity_audit(
+        cfg,
+        train_files,
+        val_files,
+        scaler,
+        imputer_weather,
+        final_test=final_test,
+    )
+    print(f"[+] Weather profile: {imputer_weather.profile} ({imputer_weather.imputer_input_dim} channels) | "
+          f"Scaling: {scaler_mode}")
     print(f"[+] Train tiles: {audit_report['train_tiles']} ({audit_report['train_csvs']} csvs) | "
           f"Val tiles: {audit_report['val_tiles']} ({audit_report['val_csvs']} csvs)")
-    print(f"[+] Tile/CSV/Split overlap: 0 | Mask-dropout verified: {audit_report['mask_dropout_samples_verified']} samples")
+    print(f"[+] Tile/CSV/Split overlap: 0 | External test access: {final_test} | "
+          f"Mask-dropout verified: {audit_report['mask_dropout_samples_verified']} samples")
     print(f"[+] Padding invariance max diff: {audit_report['padding_invariance_max_diff']}")
     print(f"[+] Scaler SHA-256: {scaler_sha}")
 
@@ -779,6 +894,7 @@ def run_benchmark(
         mask_dropout=True,
         climate_dropout_p=float(data_cfg["climate_dropout_p"]),
         seed=int(data_cfg["seed"]),
+        weather_preprocessor=imputer_weather,
     )
     val_ds = HistoryImputationDataset(
         train_dir,
@@ -788,6 +904,7 @@ def run_benchmark(
         climate_dropout_p=0.0,
         seed=int(data_cfg["seed"]) + 1,
         loo_all_points=True,
+        weather_preprocessor=imputer_weather,
     )
     val_loader = DataLoader(
         val_ds, batch_size=eval_bs, shuffle=False, collate_fn=collate_history_batch
@@ -813,9 +930,11 @@ def run_benchmark(
                 model_type=mtype,
                 seed=seed,
                 cfg=cfg,
+                weather=imputer_weather,
                 train_ds=train_ds,
                 val_loader=val_loader,
                 scaler=scaler,
+                scaler_payload=scaler_payload,
                 scaler_sha=scaler_sha,
                 train_files=train_files,
                 val_files=val_files,
@@ -834,8 +953,12 @@ def run_benchmark(
     # Copy best per-architecture frozen checkpoints and verify every saved checkpoint
     frozen_model_paths: Dict[str, Path] = {}
     canonical_map = {
-        "bigru": Path(paths_cfg["checkpoints_dir"]) / cfg["imputer_training"]["checkpoint_name"],
-        "mae": Path(paths_cfg["checkpoints_dir"]) / cfg["mae_training"]["checkpoint_name"],
+        "bigru": experiment_checkpoint_path(
+            cfg, imputer_weather, Path(paths_cfg["checkpoints_dir"]) / cfg["imputer_training"]["checkpoint_name"]
+        ),
+        "mae": experiment_checkpoint_path(
+            cfg, imputer_weather, Path(paths_cfg["checkpoints_dir"]) / cfg["mae_training"]["checkpoint_name"]
+        ),
     }
     for mtype, best_info in best_by_type.items():
         src_ckpt = Path(best_info["checkpoint_path"])
@@ -862,7 +985,7 @@ def run_benchmark(
         best_overall_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(best_frz_path, best_overall_path)
 
-    # Verify reload + frozen status on all saved checkpoints
+    # Verify reload + frozen status + embedded weather/scaler on all saved checkpoints
     loaded_models: Dict[str, torch.nn.Module] = {}
     verify_paths = list(frozen_model_paths.values()) + [best_frz_path]
     if write_canonical:
@@ -870,32 +993,38 @@ def run_benchmark(
         verify_paths.append(best_overall_path)
 
     for vp in verify_paths:
-        m_loaded, _ = load_frozen_model(vp, device=device, verify=True)
+        m_loaded, _ = load_frozen_model(
+            vp, device=device, verify=True, expected_weather=imputer_weather
+        )
         assert not m_loaded.training, f"Loaded model {vp} is not in eval mode!"
         assert all(not p.requires_grad for p in m_loaded.parameters()), (
             f"Loaded model {vp} still has requires_grad=True!"
         )
     for mtype, fpath in frozen_model_paths.items():
-        loaded_models[mtype], _ = load_frozen_model(fpath, device=device, verify=True)
+        loaded_models[mtype], _ = load_frozen_model(
+            fpath, device=device, verify=True, expected_weather=imputer_weather
+        )
 
-    # Comprehensive Leave-One-Out Benchmark across splits (history ONLY)
+    # Leave-One-Out Benchmark (val_internal only by default; id/ood_s/ood_t only with --final-test)
+    scope_desc = "ALL SPLITS (--final-test)" if final_test else "VAL_INTERNAL ONLY (test splits isolated)"
     print("\n" + "=" * 78)
-    print(" MULTI-SPLIT LEAVE-ONE-OUT RECONSTRUCTION BENCHMARK (HISTORY ONLY)")
+    print(f" LEAVE-ONE-OUT RECONSTRUCTION BENCHMARK ({scope_desc})")
     print("=" * 78)
 
     eval_splits: Dict[str, Tuple[Path, List[Path]]] = {
         "val_internal": (train_dir, val_files),
     }
-    ext_split_dirs = {
-        "id": Path(paths_cfg["val_id_data_dir"]),
-        "ood_s": Path(paths_cfg["ood_s_data_dir"]),
-        "ood_t": Path(paths_cfg["ood_t_data_dir"]),
-    }
-    for sp_name, sp_dir in ext_split_dirs.items():
-        sp_files = sorted(sp_dir.glob("*.npz"))
-        if max_val_tiles is not None:
-            sp_files = sp_files[:max_val_tiles]
-        eval_splits[sp_name] = (sp_dir, sp_files)
+    if final_test:
+        ext_split_dirs = {
+            "id": Path(paths_cfg["val_id_data_dir"]),
+            "ood_s": Path(paths_cfg["ood_s_data_dir"]),
+            "ood_t": Path(paths_cfg["ood_t_data_dir"]),
+        }
+        for sp_name, sp_dir in ext_split_dirs.items():
+            sp_files = sorted(sp_dir.glob("*.npz"))
+            if max_val_tiles is not None:
+                sp_files = sp_files[:max_val_tiles]
+            eval_splits[sp_name] = (sp_dir, sp_files)
 
     metric_rows: List[Dict[str, Any]] = []
     for sp_name, (sp_dir, sp_files) in eval_splits.items():
@@ -911,6 +1040,7 @@ def run_benchmark(
                 climate_dropout_p=0.0,
                 seed=int(data_cfg["seed"]) + 1,
                 loo_all_points=True,
+                weather_preprocessor=imputer_weather,
             )
         )
         sp_loader = (
@@ -951,6 +1081,7 @@ def run_benchmark(
 
     winner_info = {
         "best_model": winner_type,
+        "weather_profile": imputer_weather.profile,
         "best_seed": int(winner_summary["seed"]),
         "best_epoch": int(winner_summary["best_epoch"]),
         "val_internal_mae": float(winner_summary["val_mae_orig"]),
@@ -983,12 +1114,14 @@ def run_benchmark(
 
     # Print final summary leaderboard to stdout
     print("\n" + "=" * 78)
-    print(f" WINNER (on val_internal): {winner_type.upper()} (seed={winner_info['best_seed']}, "
-          f"MAE={winner_info['val_internal_mae']:.6f})")
+    print(f" WINNER (on val_internal, {imputer_weather.profile}): {winner_type.upper()} "
+          f"(seed={winner_info['best_seed']}, MAE={winner_info['val_internal_mae']:.6f})")
     print("=" * 78)
     overall = metrics_df[(metrics_df["scope"] == "ALL") & (metrics_df["position"] == "ALL")]
     for sp in ("val_internal", "id", "ood_s", "ood_t"):
         sub = overall[overall["split"] == sp].sort_values("MAE")
+        if sub.empty:
+            continue
         print(f"\n[{sp}]")
         for _, r in sub.iterrows():
             print(f"  {r['model']:<15s} | MAE={r['MAE']:.6f} | RMSE={r['RMSE']:.6f} | WMAPE={r['WMAPE']:.6f}")
@@ -1018,6 +1151,12 @@ def main():
     parser.add_argument("--max-val-tiles", type=int, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--frozen-dir", type=str, default=None)
+    parser.add_argument("--weather-profile", type=str, choices=WEATHER_PROFILES, default=None)
+    parser.add_argument(
+        "--final-test",
+        action="store_true",
+        help="Also evaluate id, ood_s, and ood_t (use ONLY once at final reporting time).",
+    )
     parser.add_argument("--device", type=str, default=None)
     args = parser.parse_args()
 
@@ -1032,6 +1171,8 @@ def main():
         max_val_tiles=args.max_val_tiles,
         output_dir=args.output_dir,
         frozen_dir=args.frozen_dir,
+        weather_profile=args.weather_profile,
+        final_test=args.final_test,
         device=args.device,
     )
 

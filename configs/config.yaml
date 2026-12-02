@@ -42,7 +42,7 @@ interpolation:
 # M2: M1 + cleaning storico. M3: M2 + clipping meteo futuro.
 # M4: interpolazione storica di M0 + maschere originali, futuro di M1.
 weather_preprocessing:
-  profile: "M0"
+  profile: "M2"
   temperature_tolerance_c: 1.0     # Soglia sperimentale per le inversioni termiche
   temperature_policy: "mask_triplet"  # Oppure "ignore" per disabilitare il controllo della terna
 
@@ -50,7 +50,7 @@ weather_preprocessing:
 # Modello di Imputazione del Passato (Bi-GRU Imputer)
 # ---------------------------------------------------------------------
 imputer_model:
-  input_dim: 27           # M0. La configurazione effettiva usa 35 canali con M1–M4
+  input_dim: 35           # M0 usa 27; M1–M4 usano 35 canali (con 8 maschere meteo)
   climate_dim: 8          # Dimensione dell'embedding per le classi climatiche di Köppen
   hidden_dim: 64
   num_layers: 2
@@ -69,7 +69,7 @@ imputer_training:
 # Modello di Imputazione Masked Autoencoder (MAE Transformer Imputer)
 # ---------------------------------------------------------------------
 mae_model:
-  input_dim: 27           # M0. La configurazione effettiva usa 35 canali con M1–M4
+  input_dim: 35           # M0 usa 27; M1–M4 usano 35 canali (con 8 maschere meteo)
   climate_dim: 8
   d_model: 64
   nhead: 4

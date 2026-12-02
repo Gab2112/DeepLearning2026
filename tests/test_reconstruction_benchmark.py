@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +20,7 @@ from src.models.bigru_imputer import compute_orbital_dynamics
 from src.data.history_dataset import HistoryImputationDataset, collate_history_batch
 from src.data.interpolation import InterpolationFactory, MAEInterpolator, ModelInterpolator
 from src.data.transforms import ArcsinhScaler
+from src.data.weather_preprocessor import WeatherPreprocessor
 from src.models.frozen import (
     build_reconstruction_model,
     extract_arch,
@@ -31,6 +33,7 @@ from src.train_reconstruction_benchmark import (
     evaluate_classical_baseline_loo,
     run_benchmark,
 )
+from src.utils.checkpoints import complete_training_checkpoint
 from src.utils.config import load_config
 
 
@@ -82,31 +85,40 @@ def test_padding_invariance_bigru_and_mae():
     torch.manual_seed(7)
     data_dir = PROJECT_ROOT / "DATA" / "train_multi_output_clear_sky"
     scaler = ArcsinhScaler(data_dir / "scaler.json")
-    ds = HistoryImputationDataset(
-        data_dir, scaler=scaler, max_files=1, mask_dropout=True, climate_dropout_p=0.0, seed=42
-    )
-    lens = [ds[i]["length"] for i in range(min(len(ds), 150))]
-    short_item = ds[int(np.argmin(lens))]
-    long_item = ds[int(np.argmax(lens))]
-    assert short_item["length"] < long_item["length"]
 
-    solo = collate_history_batch([short_item])
-    mixed = collate_history_batch([short_item, long_item])
+    for profile, input_dim in (("M0", 27), ("M2", 35)):
+        weather = WeatherPreprocessor(profile)
+        ds = HistoryImputationDataset(
+            data_dir,
+            scaler=scaler,
+            max_files=1,
+            mask_dropout=True,
+            climate_dropout_p=0.0,
+            seed=42,
+            weather_preprocessor=weather,
+        )
+        lens = [ds[i]["length"] for i in range(min(len(ds), 150))]
+        short_item = ds[int(np.argmin(lens))]
+        long_item = ds[int(np.argmax(lens))]
+        assert short_item["length"] < long_item["length"]
 
-    for name, model in [
-        ("BiGRU", BiGRUHistoryImputer(dropout=0.1).eval()),
-        ("MAE", MAEHistoryImputer(dropout=0.1).eval()),
-    ]:
-        with torch.no_grad():
-            p_solo = model(solo["input"], climate_id=solo["climate_id"], padding_mask=solo["padding_mask"])[
-                0, : short_item["length"]
-            ]
-            p_mixed = model(mixed["input"], climate_id=mixed["climate_id"], padding_mask=mixed["padding_mask"])[
-                0, : short_item["length"]
-            ]
-        diff = float((p_solo - p_mixed).abs().max().item())
-        assert diff < 1e-5, f"{name} padding invariance failed: max diff={diff:.3e}"
-    print("[+] BiGRU & MAE batch-padding invariance test PASSED.")
+        solo = collate_history_batch([short_item])
+        mixed = collate_history_batch([short_item, long_item])
+
+        for name, model in [
+            ("BiGRU", BiGRUHistoryImputer(input_dim=input_dim, dropout=0.1).eval()),
+            ("MAE", MAEHistoryImputer(input_dim=input_dim, dropout=0.1).eval()),
+        ]:
+            with torch.no_grad():
+                p_solo = model(solo["input"], climate_id=solo["climate_id"], padding_mask=solo["padding_mask"])[
+                    0, : short_item["length"]
+                ]
+                p_mixed = model(mixed["input"], climate_id=mixed["climate_id"], padding_mask=mixed["padding_mask"])[
+                    0, : short_item["length"]
+                ]
+            diff = float((p_solo - p_mixed).abs().max().item())
+            assert diff < 1e-5, f"{name} ({profile}) padding invariance failed: max diff={diff:.3e}"
+    print("[+] BiGRU & MAE batch-padding invariance test (M0 & M2) PASSED.")
 
 
 def test_loo_all_points_deterministic_no_leakage():
@@ -143,6 +155,8 @@ def test_loo_all_points_deterministic_no_leakage():
 def test_frozen_checkpoint_integrity_and_compatibility():
     cfg = load_config(PROJECT_ROOT / "configs" / "config.yaml")
     scaler_path = cfg["paths"]["scaler_path"]
+    scaler = ArcsinhScaler(scaler_path)
+    expected_weather = WeatherPreprocessor(**cfg.get("weather_preprocessing", {})).for_imputer()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
@@ -154,6 +168,13 @@ def test_frozen_checkpoint_integrity_and_compatibility():
             model = build_reconstruction_model(mtype, arch)
             assert all(p.requires_grad for p in model.parameters())
 
+            # Run 1 synthetic optimizer step so optimizer_state_dict["state"] is populated
+            opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            x_syn = torch.zeros(2, 6, arch["input_dim"])
+            out_syn = model(x_syn)
+            out_syn.pow(2).mean().backward()
+            opt.step()
+
             ckpt_path = tmp / f"{mtype}_frozen.pt"
             digest = save_frozen_checkpoint(
                 ckpt_path,
@@ -162,22 +183,34 @@ def test_frozen_checkpoint_integrity_and_compatibility():
                 arch=arch,
                 metadata={"epoch": 3, "val_mae_orig": 0.031},
                 full_config=cfg,
+                scaler=scaler.to_dict(),
+                optimizer_state_dict=opt.state_dict(),
             )
+            complete_training_checkpoint(ckpt_path, epochs=3, optimizer_steps=10, seconds=1.2, seed=42)
             # Saving mid-training must NOT freeze the live model
             assert all(p.requires_grad for p in model.parameters())
 
-            loaded, payload = load_frozen_model(ckpt_path, device="cpu", verify=True)
+            loaded, payload = load_frozen_model(
+                ckpt_path, device="cpu", verify=True, expected_weather=expected_weather
+            )
             assert not loaded.training
             assert all(not p.requires_grad for p in loaded.parameters())
             assert payload["state_dict_sha256"] == digest
+            assert loaded.weather_preprocessor == expected_weather
+            assert loaded.arcsinh_scaler.to_dict() == scaler.to_dict()
 
-            # Compatibility with InterpolationFactory
+            # Compatibility with InterpolationFactory + definitive benchmark checks
             interp = InterpolationFactory.create(
-                interp_name, checkpoint_path=ckpt_path, scaler_path=scaler_path, device="cpu"
+                interp_name,
+                checkpoint_path=ckpt_path,
+                scaler_path=scaler_path,
+                device="cpu",
+                expected_weather=expected_weather,
             )
             assert isinstance(interp, interp_cls)
             assert not interp.model.training
             assert all(not p.requires_grad for p in interp.model.parameters())
+            assert interp.training_info is not None and interp.training_info["completed_epochs"] == 3
 
             # Tamper detection
             tampered = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -192,7 +225,7 @@ def test_frozen_checkpoint_integrity_and_compatibility():
             except ValueError:
                 raised = True
             assert raised, f"Expected ValueError on tampered {mtype} checkpoint!"
-    print("[+] Frozen checkpoint integrity, tamper detection & compatibility test PASSED.")
+    print("[+] Frozen checkpoint integrity, M2 compatibility & tamper detection test PASSED.")
 
 
 def test_vectorized_classical_loo_parity():
@@ -248,6 +281,8 @@ def test_benchmark_smoke_run():
             max_val_tiles=1,
             output_dir=out_dir,
             frozen_dir=frz_dir,
+            weather_profile="M2",
+            final_test=False,
             device="cpu",
         )
         assert (out_dir / "reconstruction_metrics.csv").exists()
@@ -258,9 +293,23 @@ def test_benchmark_smoke_run():
         assert (frz_dir / "mae_frozen.pt").exists()
         assert (frz_dir / "best_imputer_frozen.pt").exists()
         assert summary["winner"]["best_model"] in ("bigru", "mae")
-        m, _ = load_frozen_model(frz_dir / "best_imputer_frozen.pt", device="cpu", verify=True)
+        assert summary["audit"]["weather_profile"] == "M2"
+        assert summary["audit"]["imputer_input_dim"] == 35
+        assert summary["audit"]["final_test_enabled"] is False
+        metrics_df = pd.read_csv(out_dir / "reconstruction_metrics.csv")
+        assert metrics_df["split"].unique().tolist() == ["val_internal"]
+
+        m, payload = load_frozen_model(
+            frz_dir / "best_imputer_frozen.pt",
+            device="cpu",
+            verify=True,
+            expected_weather=WeatherPreprocessor("M2"),
+        )
         assert not m.training and all(not p.requires_grad for p in m.parameters())
-    print("[+] Benchmark smoke run test PASSED.")
+        assert m.weather_preprocessor.profile == "M2"
+        assert getattr(m, "arcsinh_scaler", None) is not None
+        assert payload.get("training", {}).get("completed_epochs") == 1
+    print("[+] Benchmark smoke run (M2 + strict val_internal isolation) test PASSED.")
 
 
 if __name__ == "__main__":
